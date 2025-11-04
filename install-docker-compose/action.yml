@@ -16,6 +16,11 @@ inputs:
     description: 'Path where docker-compose binary will be installed'
     required: false
     default: '/usr/local/bin/docker-compose'
+  
+  cache:
+    description: 'Enable caching of Docker Compose binary (true/false)'
+    required: false
+    default: 'true'
 
 outputs:
   version:
@@ -25,6 +30,10 @@ outputs:
   installed-path:
     description: 'The path where Docker Compose was installed'
     value: ${{ steps.install.outputs.path }}
+  
+  cache-hit:
+    description: 'Whether the binary was restored from cache'
+    value: ${{ steps.cache-restore.outputs.cache-hit }}
 
 runs:
   using: 'composite'
@@ -56,19 +65,57 @@ runs:
         echo "arch=$ARCH" >> $GITHUB_OUTPUT
         echo "::endgroup::"
 
+    - name: Setup cache directory
+      id: cache-dir
+      shell: bash
+      run: |
+        # Remove 'v' prefix if present
+        VERSION="${{ inputs.version }}"
+        VERSION="${VERSION#v}"
+        
+        CACHE_DIR="${HOME}/.cache/docker-compose"
+        CACHE_FILE="${CACHE_DIR}/docker-compose-${VERSION}-${{ steps.platform.outputs.os }}-${{ steps.platform.outputs.arch }}"
+        
+        echo "cache-dir=$CACHE_DIR" >> $GITHUB_OUTPUT
+        echo "cache-file=$CACHE_FILE" >> $GITHUB_OUTPUT
+        echo "Cache file: $CACHE_FILE"
+
+    - name: Restore Docker Compose from cache
+      if: inputs.cache == 'true'
+      id: cache-restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.cache-dir.outputs.cache-file }}
+        key: docker-compose-${{ inputs.version }}-${{ steps.platform.outputs.os }}-${{ steps.platform.outputs.arch }}
+
     - name: Check if already installed
       id: check
       shell: bash
       run: |
         echo "::group::Checking existing installation"
+        CACHE_FILE="${{ steps.cache-dir.outputs.cache-file }}"
+        
+        # Check if we have it in cache
+        if [[ -f "$CACHE_FILE" ]]; then
+          echo "::notice::Docker Compose binary found in cache"
+          echo "cache-available=true" >> $GITHUB_OUTPUT
+        else
+          echo "Docker Compose binary not in cache"
+          echo "cache-available=false" >> $GITHUB_OUTPUT
+        fi
+        
+        # Check if already installed in system
         if command -v docker-compose &> /dev/null; then
           CURRENT_VERSION=$(docker-compose --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
           echo "Docker Compose is already installed: v$CURRENT_VERSION"
           echo "already-installed=true" >> $GITHUB_OUTPUT
           echo "current-version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
           
-          if [[ "$CURRENT_VERSION" == "${{ inputs.version }}" ]]; then
-            echo "::notice::Requested version ${{ inputs.version }} is already installed"
+          VERSION="${{ inputs.version }}"
+          VERSION="${VERSION#v}"
+          
+          if [[ "$CURRENT_VERSION" == "$VERSION" ]]; then
+            echo "::notice::Requested version $VERSION is already installed"
             echo "skip-install=true" >> $GITHUB_OUTPUT
           else
             echo "Different version detected. Will proceed with installation."
@@ -81,18 +128,18 @@ runs:
         fi
         echo "::endgroup::"
 
-    - name: Download and install Docker Compose
-      id: install
-      if: steps.check.outputs.skip-install != 'true'
+    - name: Download Docker Compose binary
+      id: download
+      if: steps.check.outputs.skip-install != 'true' && steps.check.outputs.cache-available != 'true'
       shell: bash
       run: |
-        echo "::group::Installing Docker Compose v${{ inputs.version }}"
+        echo "::group::Downloading Docker Compose v${{ inputs.version }}"
         
-        # Construct download URL
         VERSION="${{ inputs.version }}"
         OS="${{ steps.platform.outputs.os }}"
         ARCH="${{ steps.platform.outputs.arch }}"
-        INSTALL_PATH="${{ inputs.install-path }}"
+        CACHE_FILE="${{ steps.cache-dir.outputs.cache-file }}"
+        CACHE_DIR="${{ steps.cache-dir.outputs.cache-dir }}"
         
         # Remove 'v' prefix if present
         VERSION="${VERSION#v}"
@@ -100,18 +147,46 @@ runs:
         DOWNLOAD_URL="https://github.com/docker/compose/releases/download/v${VERSION}/docker-compose-${OS}-${ARCH}"
         
         echo "Download URL: $DOWNLOAD_URL"
-        echo "Installation path: $INSTALL_PATH"
+        echo "Cache file: $CACHE_FILE"
         
-        # Download Docker Compose
+        # Create cache directory
+        mkdir -p "$CACHE_DIR"
+        
+        # Download Docker Compose to cache
         echo "Downloading Docker Compose..."
-        if ! sudo curl -fsSL "$DOWNLOAD_URL" -o "$INSTALL_PATH"; then
+        if ! curl -fsSL "$DOWNLOAD_URL" -o "$CACHE_FILE"; then
           echo "::error::Failed to download Docker Compose from $DOWNLOAD_URL"
           echo "::error::Please verify that version $VERSION exists for platform ${OS}-${ARCH}"
           exit 1
         fi
         
         # Make it executable
-        echo "Setting executable permissions..."
+        chmod +x "$CACHE_FILE"
+        
+        echo "::notice::Docker Compose v$VERSION downloaded successfully"
+        echo "::endgroup::"
+
+    - name: Install Docker Compose from cache
+      id: install
+      if: steps.check.outputs.skip-install != 'true'
+      shell: bash
+      run: |
+        echo "::group::Installing Docker Compose v${{ inputs.version }}"
+        
+        VERSION="${{ inputs.version }}"
+        VERSION="${VERSION#v}"
+        INSTALL_PATH="${{ inputs.install-path }}"
+        CACHE_FILE="${{ steps.cache-dir.outputs.cache-file }}"
+        
+        if [[ ! -f "$CACHE_FILE" ]]; then
+          echo "::error::Cache file not found: $CACHE_FILE"
+          exit 1
+        fi
+        
+        echo "Installing from cache to: $INSTALL_PATH"
+        
+        # Copy from cache to install location
+        sudo cp "$CACHE_FILE" "$INSTALL_PATH"
         sudo chmod +x "$INSTALL_PATH"
         
         # Verify the binary is in PATH (for non-standard paths)
@@ -121,8 +196,20 @@ runs:
         fi
         
         echo "path=$INSTALL_PATH" >> $GITHUB_OUTPUT
-        echo "::notice::Docker Compose v$VERSION installed successfully at $INSTALL_PATH"
+        
+        if [[ "${{ steps.cache-restore.outputs.cache-hit }}" == "true" ]]; then
+          echo "::notice::✓ Docker Compose v$VERSION installed from cache"
+        else
+          echo "::notice::✓ Docker Compose v$VERSION installed successfully at $INSTALL_PATH"
+        fi
         echo "::endgroup::"
+
+    - name: Save Docker Compose to cache
+      if: inputs.cache == 'true' && steps.cache-restore.outputs.cache-hit != 'true' && steps.check.outputs.skip-install != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.cache-dir.outputs.cache-file }}
+        key: docker-compose-${{ inputs.version }}-${{ steps.platform.outputs.os }}-${{ steps.platform.outputs.arch }}
 
     - name: Verify installation
       id: verify
