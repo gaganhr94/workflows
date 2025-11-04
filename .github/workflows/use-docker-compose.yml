@@ -1,0 +1,15 @@
+name: Testing Docker Compose Installation
+
+on:
+  push:
+
+jobs:
+  release:
+    name: Testing Docker Compose Installation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install Docker Compose
+        uses: gaganhr94/workflows/install-docker-compose@master
+        with:
+            version: '2.37.1'
