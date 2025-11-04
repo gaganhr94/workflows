@@ -1,0 +1,156 @@
+name: 'Install Docker Compose'
+description: 'Install a specific version of Docker Compose on GitHub Actions runners'
+author: 'ghr'
+
+branding:
+  icon: 'package'
+  color: 'blue'
+
+inputs:
+  version:
+    description: 'Docker Compose version to install (e.g., 2.37.1, 2.30.0)'
+    required: false
+    default: '2.37.1'
+  
+  install-path:
+    description: 'Path where docker-compose binary will be installed'
+    required: false
+    default: '/usr/local/bin/docker-compose'
+
+outputs:
+  version:
+    description: 'The installed Docker Compose version'
+    value: ${{ steps.verify.outputs.version }}
+  
+  installed-path:
+    description: 'The path where Docker Compose was installed'
+    value: ${{ steps.install.outputs.path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Validate inputs
+      shell: bash
+      run: |
+        echo "::group::Validating inputs"
+        if [[ -z "${{ inputs.version }}" ]]; then
+          echo "::error::Version input cannot be empty"
+          exit 1
+        fi
+        echo "Requested version: ${{ inputs.version }}"
+        echo "Install path: ${{ inputs.install-path }}"
+        echo "::endgroup::"
+
+    - name: Detect platform
+      id: platform
+      shell: bash
+      run: |
+        echo "::group::Detecting platform"
+        OS=$(uname -s)
+        ARCH=$(uname -m)
+        
+        echo "Operating System: $OS"
+        echo "Architecture: $ARCH"
+        
+        echo "os=$OS" >> $GITHUB_OUTPUT
+        echo "arch=$ARCH" >> $GITHUB_OUTPUT
+        echo "::endgroup::"
+
+    - name: Check if already installed
+      id: check
+      shell: bash
+      run: |
+        echo "::group::Checking existing installation"
+        if command -v docker-compose &> /dev/null; then
+          CURRENT_VERSION=$(docker-compose --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+          echo "Docker Compose is already installed: v$CURRENT_VERSION"
+          echo "already-installed=true" >> $GITHUB_OUTPUT
+          echo "current-version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
+          
+          if [[ "$CURRENT_VERSION" == "${{ inputs.version }}" ]]; then
+            echo "::notice::Requested version ${{ inputs.version }} is already installed"
+            echo "skip-install=true" >> $GITHUB_OUTPUT
+          else
+            echo "Different version detected. Will proceed with installation."
+            echo "skip-install=false" >> $GITHUB_OUTPUT
+          fi
+        else
+          echo "Docker Compose is not installed"
+          echo "already-installed=false" >> $GITHUB_OUTPUT
+          echo "skip-install=false" >> $GITHUB_OUTPUT
+        fi
+        echo "::endgroup::"
+
+    - name: Download and install Docker Compose
+      id: install
+      if: steps.check.outputs.skip-install != 'true'
+      shell: bash
+      run: |
+        echo "::group::Installing Docker Compose v${{ inputs.version }}"
+        
+        # Construct download URL
+        VERSION="${{ inputs.version }}"
+        OS="${{ steps.platform.outputs.os }}"
+        ARCH="${{ steps.platform.outputs.arch }}"
+        INSTALL_PATH="${{ inputs.install-path }}"
+        
+        # Remove 'v' prefix if present
+        VERSION="${VERSION#v}"
+        
+        DOWNLOAD_URL="https://github.com/docker/compose/releases/download/v${VERSION}/docker-compose-${OS}-${ARCH}"
+        
+        echo "Download URL: $DOWNLOAD_URL"
+        echo "Installation path: $INSTALL_PATH"
+        
+        # Download Docker Compose
+        echo "Downloading Docker Compose..."
+        if ! sudo curl -fsSL "$DOWNLOAD_URL" -o "$INSTALL_PATH"; then
+          echo "::error::Failed to download Docker Compose from $DOWNLOAD_URL"
+          echo "::error::Please verify that version $VERSION exists for platform ${OS}-${ARCH}"
+          exit 1
+        fi
+        
+        # Make it executable
+        echo "Setting executable permissions..."
+        sudo chmod +x "$INSTALL_PATH"
+        
+        # Verify the binary is in PATH (for non-standard paths)
+        INSTALL_DIR=$(dirname "$INSTALL_PATH")
+        if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
+          echo "::warning::$INSTALL_DIR is not in PATH. You may need to add it manually."
+        fi
+        
+        echo "path=$INSTALL_PATH" >> $GITHUB_OUTPUT
+        echo "::notice::Docker Compose v$VERSION installed successfully at $INSTALL_PATH"
+        echo "::endgroup::"
+
+    - name: Verify installation
+      id: verify
+      shell: bash
+      run: |
+        echo "::group::Verifying installation"
+        
+        if ! command -v docker-compose &> /dev/null; then
+          echo "::error::docker-compose command not found after installation"
+          exit 1
+        fi
+        
+        # Get installed version
+        INSTALLED_VERSION=$(docker-compose --version)
+        echo "Installation verified: $INSTALLED_VERSION"
+        
+        # Extract version number
+        VERSION_NUMBER=$(echo "$INSTALLED_VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+        echo "version=$VERSION_NUMBER" >> $GITHUB_OUTPUT
+        
+        # Verify it matches requested version
+        REQUESTED_VERSION="${{ inputs.version }}"
+        REQUESTED_VERSION="${REQUESTED_VERSION#v}"
+        
+        if [[ "$VERSION_NUMBER" == "$REQUESTED_VERSION" ]]; then
+          echo "::notice::✓ Successfully installed Docker Compose v$VERSION_NUMBER"
+        else
+          echo "::warning::Version mismatch: requested v$REQUESTED_VERSION but got v$VERSION_NUMBER"
+        fi
+        
+        echo "::endgroup::"
